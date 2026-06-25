@@ -1,0 +1,16 @@
+# Arduino build artifacts
+build/
+*.elf
+*.bin
+*.hex
+*.map
+
+# Arduino IDE temp files
+*.bak
+.idea/
+.vscode/
+
+# OS files
+Thumbs.db
+.DS_Store
+desktop.ini

@@ -1,0 +1,256 @@
+/*******************************************************
+  ESP32 + Blynk
+  Sistem Kontrol Otomatis Exhaust & Mist
+  - 2 Sensor BME280
+  - 2 Exhaust Fan (Relay)
+  - 2 Mist (SSR)
+  - Threshold ON & OFF (tanpa hysteresis)
+  - Manual & Auto Mode
+*******************************************************/
+
+/* ===================== KONFIGURASI BLYNK ===================== */
+#define BLYNK_TEMPLATE_ID   "TMPL66y0EiiJZ"
+#define BLYNK_TEMPLATE_NAME "IOT RBW"
+#define BLYNK_PRINT Serial
+
+/* ===================== LIBRARY ===================== */
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <Wire.h>
+#include <Adafruit_BME280.h>
+#include "time.h"
+
+/* ===================== DATA WIFI & BLYNK ===================== */
+char auth[] = "u0if0vBTxmaqYEhIsYcRkHNrYsnex63j";
+char ssid[] = "JAN DITANYO";
+char pass[] = "gasankecil1976";
+
+/* ===================== ALAMAT I2C BME280 ===================== */
+#define BME1_ADDR 0x76
+#define BME2_ADDR 0x77
+
+/* ===================== PIN HARDWARE ===================== */
+// SSR Mist
+#define SSR_MIST1_PIN 26
+#define SSR_MIST2_PIN 33
+
+// Relay Exhaust
+#define RELAY_EX1_PIN 13
+#define RELAY_EX2_PIN 14
+
+/* ===================== LOGIKA RELAY ===================== */
+// Jika relay aktif LOW → tukar HIGH & LOW
+#define RELAY_ON  LOW
+#define RELAY_OFF HIGH
+
+/* ===================== OBJEK SENSOR ===================== */
+Adafruit_BME280 bme1;
+Adafruit_BME280 bme2;
+
+/* ===================== STATUS PERANGKAT ===================== */
+bool exhaust1State = false;
+bool exhaust2State = false;
+bool mist1State    = false;
+bool mist2State    = false;
+
+/* ===================== STATUS MANUAL ===================== */
+bool manualEx1   = false;
+bool manualEx2   = false;
+bool manualMist1 = false;
+bool manualMist2 = false;
+
+/* ===================== THRESHOLD GLOBAL ===================== */
+// Exhaust Fan (Suhu)
+float tempOnThreshold  = 32.0;   // HIDUP
+float tempOffThreshold = 30.0;   // MATI
+
+// Mist (Kelembapan)
+float humOnThreshold   = 75.0;   // HIDUP
+float humOffThreshold  = 80.0;   // MATI
+
+/* ===================== JAM OTOMATIS ===================== */
+int autoStartHour = 8;
+int autoEndHour   = 18;
+
+/* ===================== TIMER SENSOR ===================== */
+unsigned long lastReadMillis = 0;
+const unsigned long SENSOR_INTERVAL = 3000;
+
+/* ===================== VIRTUAL PIN BLYNK ===================== */
+// Manual Switch
+#define VP_EX1     V1
+#define VP_EX2     V2
+#define VP_MIST1   V3
+#define VP_MIST2   V4
+
+// Monitoring
+#define VP_TEMP1   V20
+#define VP_HUM1    V21
+#define VP_TEMP2   V22
+#define VP_HUM2    V23
+
+// Threshold Exhaust
+#define VP_TEMP_ON   V30
+#define VP_TEMP_OFF  V31
+
+// Threshold Mist
+#define VP_HUM_ON    V32
+#define VP_HUM_OFF   V33
+
+// Jam Auto
+#define VP_AUTO_START V40
+#define VP_AUTO_END   V41
+
+/* ============================================================
+   CEK APAKAH SAAT INI DALAM JAM AUTO
+============================================================ */
+bool isWithinAutoTime() {
+  time_t now = time(nullptr);
+  struct tm timeinfo;
+  localtime_r(&now, &timeinfo);
+  int hour = timeinfo.tm_hour;
+
+  // Jam normal (contoh 08–18)
+  if (autoStartHour <= autoEndHour) {
+    return (hour >= autoStartHour && hour < autoEndHour);
+  }
+  // Jam lintas malam (contoh 20–06)
+  else {
+    return (hour >= autoStartHour || hour < autoEndHour);
+  }
+}
+
+/* ============================================================
+   FUNGSI RELAY EXHAUST
+============================================================ */
+void setRelay(int pin, bool &state, bool on) {
+  if (state == on) return;
+  state = on;
+  digitalWrite(pin, on ? RELAY_ON : RELAY_OFF);
+}
+
+/* ============================================================
+   FUNGSI SSR MIST
+============================================================ */
+void setSSR(int pin, bool &state, bool on) {
+  if (state == on) return;
+  state = on;
+  digitalWrite(pin, on ? HIGH : LOW);
+}
+
+/* ===================== CALLBACK BLYNK ===================== */
+// Manual
+BLYNK_WRITE(VP_EX1)   { manualEx1   = param.asInt(); }
+BLYNK_WRITE(VP_EX2)   { manualEx2   = param.asInt(); }
+BLYNK_WRITE(VP_MIST1) { manualMist1 = param.asInt(); }
+BLYNK_WRITE(VP_MIST2) { manualMist2 = param.asInt(); }
+
+// Threshold Exhaust
+BLYNK_WRITE(VP_TEMP_ON)  { tempOnThreshold  = param.asFloat(); }
+BLYNK_WRITE(VP_TEMP_OFF) { tempOffThreshold = param.asFloat(); }
+
+// Threshold Mist
+BLYNK_WRITE(VP_HUM_ON)   { humOnThreshold   = param.asFloat(); }
+BLYNK_WRITE(VP_HUM_OFF)  { humOffThreshold  = param.asFloat(); }
+
+// Jam Auto
+BLYNK_WRITE(VP_AUTO_START) { autoStartHour = param.asInt(); }
+BLYNK_WRITE(VP_AUTO_END)   { autoEndHour   = param.asInt(); }
+
+/* ===================== SETUP ===================== */
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(SSR_MIST1_PIN, OUTPUT);
+  pinMode(SSR_MIST2_PIN, OUTPUT);
+  pinMode(RELAY_EX1_PIN, OUTPUT);
+  pinMode(RELAY_EX2_PIN, OUTPUT);
+
+  // Matikan semua perangkat saat awal
+  digitalWrite(RELAY_EX1_PIN, RELAY_OFF);
+  digitalWrite(RELAY_EX2_PIN, RELAY_OFF);
+  digitalWrite(SSR_MIST1_PIN, LOW);
+  digitalWrite(SSR_MIST2_PIN, LOW);
+
+  // I2C ESP32
+  Wire.begin(2, 4);
+
+  // Sensor
+  bme1.begin(BME1_ADDR);
+  bme2.begin(BME2_ADDR);
+
+  // Blynk
+  Blynk.begin(auth, ssid, pass);
+
+  // NTP (WIB)
+  configTime(7 * 3600, 0, "pool.ntp.org");
+}
+
+/* ===================== LOOP ===================== */
+void loop() {
+  Blynk.run();
+
+  if (millis() - lastReadMillis >= SENSOR_INTERVAL) {
+    lastReadMillis = millis();
+
+    // Baca sensor
+    float t1 = bme1.readTemperature();
+    float h1 = bme1.readHumidity();
+    float t2 = bme2.readTemperature();
+    float h2 = bme2.readHumidity();
+
+    // Kirim ke Blynk
+    Blynk.virtualWrite(VP_TEMP1, t1);
+    Blynk.virtualWrite(VP_HUM1,  h1);
+    Blynk.virtualWrite(VP_TEMP2, t2);
+    Blynk.virtualWrite(VP_HUM2,  h2);
+
+    bool autoTime = isWithinAutoTime();
+
+    /* ================= LANTAI 1 ================= */
+    // Mist
+    if (manualMist1)
+      setSSR(SSR_MIST1_PIN, mist1State, true);
+    else if (autoTime) {
+      if (h1 <= humOnThreshold)
+        setSSR(SSR_MIST1_PIN, mist1State, true);
+      else if (h1 >= humOffThreshold)
+        setSSR(SSR_MIST1_PIN, mist1State, false);
+    } else
+      setSSR(SSR_MIST1_PIN, mist1State, false);
+
+    // Exhaust
+    if (manualEx1)
+      setRelay(RELAY_EX1_PIN, exhaust1State, true);
+    else if (autoTime) {
+      if (t1 >= tempOnThreshold)
+        setRelay(RELAY_EX1_PIN, exhaust1State, true);
+      else if (t1 <= tempOffThreshold)
+        setRelay(RELAY_EX1_PIN, exhaust1State, false);
+    } else
+      setRelay(RELAY_EX1_PIN, exhaust1State, false);
+
+    /* ================= LANTAI 2 ================= */
+    // Mist
+    if (manualMist2)
+      setSSR(SSR_MIST2_PIN, mist2State, true);
+    else if (autoTime) {
+      if (h2 <= humOnThreshold)
+        setSSR(SSR_MIST2_PIN, mist2State, true);
+      else if (h2 >= humOffThreshold)
+        setSSR(SSR_MIST2_PIN, mist2State, false);
+    } else
+      setSSR(SSR_MIST2_PIN, mist2State, false);
+
+    // Exhaust
+    if (manualEx2)
+      setRelay(RELAY_EX2_PIN, exhaust2State, true);
+    else if (autoTime) {
+      if (t2 >= tempOnThreshold)
+        setRelay(RELAY_EX2_PIN, exhaust2State, true);
+      else if (t2 <= tempOffThreshold)
+        setRelay(RELAY_EX2_PIN, exhaust2State, false);
+    } else
+      setRelay(RELAY_EX2_PIN, exhaust2State, false);
+  }
+}

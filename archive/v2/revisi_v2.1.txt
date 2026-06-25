@@ -1,0 +1,210 @@
+/*******************************************************
+  ESP32 CONTROLLER FINAL (FIX IDF 5.x)
+  - MANUAL ONLY
+  - AUTO OFF SAFETY TIMER (GROUP BASED)
+  - WATCHDOG (ESP32 CORE BARU)
+  - AUTO RECONNECT WIFI & BLYNK
+  - STATUS LED BLYNK (PER DEVICE)
+  - DISPLAY TEMP & HUM DARI DEVICE SENSOR
+*******************************************************/
+
+#define BLYNK_TEMPLATE_ID   "TMPL6lii7qYy"
+#define BLYNK_TEMPLATE_NAME "CONTROLLER RBW"
+#define BLYNK_PRINT Serial
+
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <esp_task_wdt.h>
+
+/* ================= WIFI ================= */
+char auth[] = "FNb4qmjulFDfVrPtb-hgXXRihrz4NHNS";
+char ssid[] = "JAN DITANYO";
+char pass[] = "gasankecil1976";
+
+/* ================= PIN ================= */
+// SSR MIST (ACTIVE HIGH)
+#define SSR_MIST1 26
+#define SSR_MIST2 33
+
+// RELAY EXHAUST (ACTIVE LOW)
+#define EX1 13
+#define EX2 14
+#define RELAY_ON  LOW
+#define RELAY_OFF HIGH
+
+/* ================= VIRTUAL PIN ================= */
+// Manual control
+#define VP_EX1     V1
+#define VP_EX2     V2
+#define VP_MIST1   V3
+#define VP_MIST2   V4
+
+// Auto-off timer (MENIT) - GROUP
+#define VP_MIST_TIMER V60
+#define VP_EX_TIMER   V61
+
+// STATUS LED
+#define VP_LED_EX1    V11
+#define VP_LED_EX2    V12
+#define VP_LED_MIST1  V13
+#define VP_LED_MIST2  V14
+
+// SHARED DATA FROM SENSOR
+#define VP_SHARED_TEMP V20
+#define VP_SHARED_HUM  V21
+
+// DISPLAY DI CONTROLLER UI
+#define VP_CTRL_TEMP  V30
+#define VP_CTRL_HUM   V31
+
+/* ================= AUTO OFF ================= */
+unsigned long mistAutoOffMin = 120;
+unsigned long exAutoOffMin   = 180;
+
+unsigned long mistStartTime = 0;
+unsigned long exStartTime   = 0;
+
+// GROUP STATUS
+bool mistGroupActive = false;
+bool exGroupActive   = false;
+
+/* ================= SHARED DATA ================= */
+float sharedTemperature = 0;
+float sharedHumidity    = 0;
+
+/* ================= WATCHDOG ================= */
+#define WDT_TIMEOUT 15
+
+/* ================= FUNCTION ================= */
+void mistManualControl(int pin, bool on) {
+  digitalWrite(pin, on ? HIGH : LOW);
+
+  if (on) {
+    mistGroupActive = true;
+    if (mistStartTime == 0) mistStartTime = millis();
+  }
+
+  if (!digitalRead(SSR_MIST1) && !digitalRead(SSR_MIST2)) {
+    mistGroupActive = false;
+    mistStartTime = 0;
+  }
+}
+
+void exhaustManualControl(int pin, bool on) {
+  digitalWrite(pin, on ? RELAY_ON : RELAY_OFF);
+
+  if (on) {
+    exGroupActive = true;
+    if (exStartTime == 0) exStartTime = millis();
+  }
+
+  if (digitalRead(EX1) == RELAY_OFF && digitalRead(EX2) == RELAY_OFF) {
+    exGroupActive = false;
+    exStartTime = 0;
+  }
+}
+
+void reconnectBlynk() {
+  if (!Blynk.connected()) {
+    Blynk.connect(5000);
+  }
+}
+
+/* ================= BLYNK CALLBACK ================= */
+// MANUAL CONTROL
+BLYNK_WRITE(VP_MIST1) { mistManualControl(SSR_MIST1, param.asInt()); }
+BLYNK_WRITE(VP_MIST2) { mistManualControl(SSR_MIST2, param.asInt()); }
+BLYNK_WRITE(VP_EX1)   { exhaustManualControl(EX1, param.asInt()); }
+BLYNK_WRITE(VP_EX2)   { exhaustManualControl(EX2, param.asInt()); }
+
+// TIMER SETTING (GROUP)
+BLYNK_WRITE(VP_MIST_TIMER) { mistAutoOffMin = param.asInt(); }
+BLYNK_WRITE(VP_EX_TIMER)   { exAutoOffMin   = param.asInt(); }
+
+// DATA DARI SENSOR
+BLYNK_WRITE(VP_SHARED_TEMP) { sharedTemperature = param.asFloat(); }
+BLYNK_WRITE(VP_SHARED_HUM)  { sharedHumidity    = param.asFloat(); }
+
+/* ================= SETUP ================= */
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(SSR_MIST1, OUTPUT);
+  pinMode(SSR_MIST2, OUTPUT);
+  pinMode(EX1, OUTPUT);
+  pinMode(EX2, OUTPUT);
+
+  digitalWrite(SSR_MIST1, LOW);
+  digitalWrite(SSR_MIST2, LOW);
+  digitalWrite(EX1, RELAY_OFF);
+  digitalWrite(EX2, RELAY_OFF);
+
+  /* WATCHDOG */
+  esp_task_wdt_config_t wdt_config = {
+    .timeout_ms = WDT_TIMEOUT * 1000,
+    .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
+    .trigger_panic = true
+  };
+  esp_task_wdt_init(&wdt_config);
+  esp_task_wdt_add(NULL);
+
+  Blynk.begin(auth, ssid, pass);
+
+  // Ambil nilai terakhir dari cloud
+  Blynk.syncVirtual(VP_SHARED_TEMP);
+  Blynk.syncVirtual(VP_SHARED_HUM);
+}
+
+/* ================= LOOP ================= */
+void loop() {
+  esp_task_wdt_reset();
+
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.reconnect();
+    delay(1000);
+    return;
+  }
+
+  reconnectBlynk();
+  Blynk.run();
+
+  unsigned long now = millis();
+
+  /* ===== AUTO OFF MIST (GROUP) ===== */
+  if (mistGroupActive && mistAutoOffMin > 0 && mistStartTime > 0 &&
+      now - mistStartTime >= mistAutoOffMin * 60000UL) {
+
+    digitalWrite(SSR_MIST1, LOW);
+    digitalWrite(SSR_MIST2, LOW);
+    mistGroupActive = false;
+    mistStartTime = 0;
+
+    Blynk.logEvent("auto_off", "⏱️ Semua MIST dimatikan otomatis");
+  }
+
+  /* ===== AUTO OFF EXHAUST (GROUP) ===== */
+  if (exGroupActive && exAutoOffMin > 0 && exStartTime > 0 &&
+      now - exStartTime >= exAutoOffMin * 60000UL) {
+
+    digitalWrite(EX1, RELAY_OFF);
+    digitalWrite(EX2, RELAY_OFF);
+    exGroupActive = false;
+    exStartTime = 0;
+
+    Blynk.logEvent("auto_off", "⏱️ Semua EXHAUST dimatikan otomatis");
+  }
+
+  /* ===== STATUS LED ===== */
+  Blynk.virtualWrite(VP_LED_EX1,   digitalRead(EX1) == RELAY_ON ? 255 : 0);
+  Blynk.virtualWrite(VP_LED_EX2,   digitalRead(EX2) == RELAY_ON ? 255 : 0);
+  Blynk.virtualWrite(VP_LED_MIST1, digitalRead(SSR_MIST1) == HIGH ? 255 : 0);
+  Blynk.virtualWrite(VP_LED_MIST2, digitalRead(SSR_MIST2) == HIGH ? 255 : 0);
+
+  /* ===== DISPLAY TEMP & HUM ===== */
+  static unsigned long lastUI = 0;
+  if (millis() - lastUI > 5000) {
+    lastUI = millis();
+    Blynk.virtualWrite(VP_CTRL_TEMP, sharedTemperature);
+    Blynk.virtualWrite(VP_CTRL_HUM,  sharedHumidity);
+  }
+}

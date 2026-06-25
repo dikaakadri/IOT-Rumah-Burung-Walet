@@ -1,0 +1,167 @@
+/*******************************************************
+  ESP32 CONTROLLER FINAL (FIX IDF 5.x)
+  - MANUAL ONLY
+  - AUTO OFF SAFETY TIMER (BY TYPE)
+  - WATCHDOG (ESP32 CORE BARU)
+  - AUTO RECONNECT WIFI & BLYNK
+  - STATUS LED BLYNK (PER DEVICE)
+*******************************************************/
+
+#define BLYNK_TEMPLATE_ID   "TMPL66y0EiiJZ"
+#define BLYNK_TEMPLATE_NAME "IOT RBW"
+#define BLYNK_PRINT Serial
+
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <esp_task_wdt.h>
+
+/* ================= WIFI ================= */
+char auth[] = "u0if0vBTxmaqYEhIsYcRkHNrYsnex63j";
+char ssid[] = "JAN DITANYO";
+char pass[] = "gasankecil1976";
+
+/* ================= PIN ================= */
+// SSR MIST (ACTIVE HIGH)
+#define SSR_MIST1 26
+#define SSR_MIST2 33
+
+// RELAY EXHAUST (ACTIVE LOW)
+#define EX1 13
+#define EX2 14
+#define RELAY_ON  LOW
+#define RELAY_OFF HIGH
+
+/* ================= VIRTUAL PIN ================= */
+// Manual control
+#define VP_EX1     V1
+#define VP_EX2     V2
+#define VP_MIST1   V3
+#define VP_MIST2   V4
+
+// Auto-off setting (MENIT)
+#define VP_MIST_TIMER V60
+#define VP_EX_TIMER   V61
+
+// STATUS LED
+#define VP_LED_EX1    V11
+#define VP_LED_EX2    V12
+#define VP_LED_MIST1  V13
+#define VP_LED_MIST2  V14
+
+/* ================= AUTO OFF (BY TYPE) ================= */
+unsigned long mistAutoOffMin = 120;   // default 2 jam
+unsigned long exAutoOffMin   = 180;   // default 3 jam
+
+unsigned long mistStartTime = 0;
+unsigned long exStartTime   = 0;
+
+/* ================= WATCHDOG ================= */
+#define WDT_TIMEOUT 15   // detik
+
+/* ================= FUNCTION ================= */
+void mistManualControl(int pin, bool on) {
+  digitalWrite(pin, on ? HIGH : LOW);
+
+  if (on && mistStartTime == 0) {
+    mistStartTime = millis();
+  }
+
+  if (!digitalRead(SSR_MIST1) && !digitalRead(SSR_MIST2)) {
+    mistStartTime = 0;
+  }
+}
+
+void exhaustManualControl(int pin, bool on) {
+  digitalWrite(pin, on ? RELAY_ON : RELAY_OFF);
+
+  if (on && exStartTime == 0) {
+    exStartTime = millis();
+  }
+
+  if (digitalRead(EX1) == RELAY_OFF && digitalRead(EX2) == RELAY_OFF) {
+    exStartTime = 0;
+  }
+}
+
+void reconnectBlynk() {
+  if (!Blynk.connected()) {
+    Blynk.connect(5000);
+  }
+}
+
+/* ================= BLYNK CALLBACK ================= */
+BLYNK_WRITE(VP_MIST1) { mistManualControl(SSR_MIST1, param.asInt()); }
+BLYNK_WRITE(VP_MIST2) { mistManualControl(SSR_MIST2, param.asInt()); }
+BLYNK_WRITE(VP_EX1)   { exhaustManualControl(EX1, param.asInt()); }
+BLYNK_WRITE(VP_EX2)   { exhaustManualControl(EX2, param.asInt()); }
+
+BLYNK_WRITE(VP_MIST_TIMER) { mistAutoOffMin = param.asInt(); }
+BLYNK_WRITE(VP_EX_TIMER)   { exAutoOffMin   = param.asInt(); }
+
+/* ================= SETUP ================= */
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(SSR_MIST1, OUTPUT);
+  pinMode(SSR_MIST2, OUTPUT);
+  pinMode(EX1, OUTPUT);
+  pinMode(EX2, OUTPUT);
+
+  digitalWrite(SSR_MIST1, LOW);
+  digitalWrite(SSR_MIST2, LOW);
+  digitalWrite(EX1, RELAY_OFF);
+  digitalWrite(EX2, RELAY_OFF);
+
+  /* ===== WATCHDOG INIT ===== */
+  esp_task_wdt_config_t wdt_config = {
+    .timeout_ms = WDT_TIMEOUT * 1000,
+    .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
+    .trigger_panic = true
+  };
+  esp_task_wdt_init(&wdt_config);
+  esp_task_wdt_add(NULL);
+
+  Blynk.begin(auth, ssid, pass);
+}
+
+/* ================= LOOP ================= */
+void loop() {
+  esp_task_wdt_reset();
+
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.reconnect();
+    delay(1000);
+    return;
+  }
+
+  reconnectBlynk();
+  Blynk.run();
+
+  unsigned long now = millis();
+
+  /* ===== AUTO OFF MIST ===== */
+  if (mistAutoOffMin > 0 && mistStartTime > 0) {
+    if (now - mistStartTime >= mistAutoOffMin * 60000UL) {
+      digitalWrite(SSR_MIST1, LOW);
+      digitalWrite(SSR_MIST2, LOW);
+      mistStartTime = 0;
+      Blynk.logEvent("auto_off", "⏱️ Semua MIST dimatikan otomatis");
+    }
+  }
+
+  /* ===== AUTO OFF EXHAUST ===== */
+  if (exAutoOffMin > 0 && exStartTime > 0) {
+    if (now - exStartTime >= exAutoOffMin * 60000UL) {
+      digitalWrite(EX1, RELAY_OFF);
+      digitalWrite(EX2, RELAY_OFF);
+      exStartTime = 0;
+      Blynk.logEvent("auto_off", "⏱️ Semua EXHAUST dimatikan otomatis");
+    }
+  }
+
+  /* ===== STATUS LED UPDATE ===== */
+  Blynk.virtualWrite(VP_LED_EX1,   digitalRead(EX1) == RELAY_ON ? 255 : 0);
+  Blynk.virtualWrite(VP_LED_EX2,   digitalRead(EX2) == RELAY_ON ? 255 : 0);
+  Blynk.virtualWrite(VP_LED_MIST1, digitalRead(SSR_MIST1) == HIGH ? 255 : 0);
+  Blynk.virtualWrite(VP_LED_MIST2, digitalRead(SSR_MIST2) == HIGH ? 255 : 0);
+}
